@@ -1,0 +1,422 @@
+// Blood port of c/bench.c. Usage: bench <workload> <naive|opt> <input> <reps>
+namespace bench
+
+const FNV_SEED: u64 = 0xcbf29ce484222325
+const FNV_PRIME: u64 = 0x100000001b3
+
+pub struct Input { pub data: Vec<u8>, pub n: u64 }
+
+fn mix(h: u64, x: u64) -> u64 {
+    let m = (h ^ x).wrapping_mul(FNV_PRIME)
+    m ^ (m >> 32)
+}
+
+fn fnv(s: [u8]) -> u64 {
+    let h: u64 = FNV_SEED
+    for c in s { h = (h ^ c.to_u64()).wrapping_mul(FNV_PRIME) }
+    h
+}
+
+fn is_space(c: u8) -> bool { c == ' ' || c == '\n' }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_alpha(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+// ---- matmul ----
+fn elem_a(i: u64, j: u64) -> f64 { ((i * 31 + j * 17) % 97).to_f64() / 97.0 }
+fn elem_b(i: u64, j: u64) -> f64 { ((i * 13 + j * 29) % 89).to_f64() / 89.0 }
+
+fn matmul_naive(input: Input) -> u64 {
+    let n = input.n
+    let a: Vec<Vec<f64>> = []
+    let b: Vec<Vec<f64>> = []
+    let c: Vec<Vec<f64>> = []
+    for i in 0..n {
+        let ra: Vec<f64> = Vec.filled(n, 0.0)
+        let rb: Vec<f64> = Vec.filled(n, 0.0)
+        for j in 0..n {
+            ra[j] = elem_a(i, j)
+            rb[j] = elem_b(i, j)
+        }
+        a.push(move ra)
+        b.push(move rb)
+        c.push(Vec.filled(n, 0.0))
+    }
+    for i in 0..n {
+        for j in 0..n {
+            let s: f64 = 0.0
+            for k in 0..n { s += a[i][k] * b[k][j] }
+            c[i][j] = s
+        }
+    }
+    let h: u64 = 0
+    for row in c {
+        for x in row { h = mix(h, x.to_bits()) }
+    }
+    h
+}
+
+fn axpy(mut c: [f64], f: f64, b: [f64]) {
+    let n = c.len()
+    let src = b[0..n]
+    for j in 0..n { c[j] += f * src[j] }
+}
+
+fn matmul_opt(input: Input) -> u64 {
+    let n = input.n
+    let bk: u64 = 64
+    let bj: u64 = 256
+    let a: Vec<f64> = Vec.filled(n * n, 0.0)
+    let b: Vec<f64> = Vec.filled(n * n, 0.0)
+    let c: Vec<f64> = Vec.filled(n * n, 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            a[i * n + j] = elem_a(i, j)
+            b[i * n + j] = elem_b(i, j)
+        }
+    }
+    let kk: u64 = 0
+    while kk < n {
+        let ke = std.num.min(kk + bk, n)
+        let jj: u64 = 0
+        while jj < n {
+            let je = std.num.min(jj + bj, n)
+            for i in 0..n {
+                for k in kk..ke {
+                    let f = a[i * n + k]
+                    axpy(mut c.slice_mut(i * n + jj, i * n + je), f, b[k * n + jj..k * n + je])
+                }
+            }
+            jj += bj
+        }
+        kk += bk
+    }
+    let h: u64 = 0
+    for x in c { h = mix(h, x.to_bits()) }
+    h
+}
+
+// ---- wordcount ----
+fn wordcount_naive(input: Input) -> u64 fails { std.Malformed } {
+    let t = input.data.view_of()
+    let len = t.len()
+    let ws: Vec<str> = []
+    let i: u64 = 0
+    while i < len {
+        while i < len && is_space(t[i]) { i += 1 }
+        let s = i
+        while i < len && !is_space(t[i]) { i += 1 }
+        if i > s { ws.push(std.text.from_utf8_slice(t[s..i])?) }
+    }
+    ws.sort()
+    let sum: u64 = 0
+    let uniq: u64 = 0
+    let a: u64 = 0
+    while a < ws.len() {
+        let b = a + 1
+        while b < ws.len() && ws[a] == ws[b] { b += 1 }
+        sum = sum.wrapping_add(mix(fnv(ws[a]), b - a))
+        uniq += 1
+        a = b
+    }
+    sum ^ uniq
+}
+
+@derive(Copy) pub struct Slot { pub hash: u64, pub off: u64, pub len: u64, pub count: u64 }
+
+fn wordcount_opt(input: Input) -> u64 {
+    let slots: u64 = 131072
+    let mask = slots - 1
+    let t = input.data.view_of()
+    let len = t.len()
+    let tab: Vec<Slot> = Vec.filled(slots, Slot { hash: 0, off: 0, len: 0, count: 0 })
+    let i: u64 = 0
+    let uniq: u64 = 0
+    while i < len {
+        if is_space(t[i]) {
+            i += 1
+            continue
+        }
+        let s = i
+        let h: u64 = FNV_SEED
+        while i < len && !is_space(t[i]) {
+            h = (h ^ t[i].to_u64()).wrapping_mul(FNV_PRIME)
+            i += 1
+        }
+        let w = i - s
+        let at = (h ^ (h >> 32)) & mask
+        while true {
+            let count = tab[at].count
+            if count == 0 {
+                uniq += 1
+                assert uniq <= slots / 4 * 3
+                tab[at] = Slot { hash: h, off: s, len: w, count: 1 }
+                break
+            }
+            let off = tab[at].off
+            if tab[at].hash == h && tab[at].len == w && t[off..off + w] == t[s..s + w] {
+                tab[at].count = count + 1
+                break
+            }
+            at = (at + 1) & mask
+        }
+    }
+    let sum: u64 = 0
+    for e in tab {
+        if e.count != 0 { sum = sum.wrapping_add(mix(e.hash, e.count)) }
+    }
+    sum ^ uniq
+}
+
+// ---- json ----
+@derive(Copy) pub struct Stats { pub ints: u64 = 0, pub strs: u64 = 0, pub str_sum: u64 = 0, pub objs: u64 = 0, pub arrs: u64 = 0, pub lits: u64 = 0 }
+
+fn Stats.digest(s: Stats) -> u64 {
+    mix(mix(mix(mix(mix(mix(0, s.ints), s.strs), s.str_sum), s.objs), s.arrs), s.lits)
+}
+
+pub enum Tok { Obj, Arr, Str(str), Num(str), Lit(str) }
+
+fn json_naive(input: Input) -> u64 fails { std.Malformed, std.Overflow } {
+    let t = input.data.view_of()
+    let len = t.len()
+    let ts: Vec<Tok> = []
+    let i: u64 = 0
+    while i < len {
+        let c = t[i]
+        let s = i
+        i += 1
+        if c == '"' {
+            while t[i] != '"' { i += if t[i] == '\\' { 2 } else { 1 } }
+            ts.push(Tok.Str(std.text.from_utf8_slice(t[s + 1..i])?))
+            i += 1
+        } else if c == '-' || is_digit(c) {
+            while i < len && is_digit(t[i]) { i += 1 }
+            ts.push(Tok.Num(std.text.from_utf8_slice(t[s..i])?))
+        } else if is_alpha(c) {
+            while i < len && is_alpha(t[i]) { i += 1 }
+            ts.push(Tok.Lit(std.text.from_utf8_slice(t[s..i])?))
+        } else if c == '{' {
+            ts.push(Tok.Obj)
+        } else if c == '[' {
+            ts.push(Tok.Arr)
+        }
+    }
+    let st = Stats {}
+    for tok in ts {
+        match tok {
+            .Obj => { st.objs += 1 }
+            .Arr => { st.arrs += 1 }
+            .Lit(_) => { st.lits += 1 }
+            .Num(x) => { st.ints = st.ints.wrapping_add(std.num.parse_i64(x)?.to_u64()) }
+            .Str(x) => {
+                st.strs += 1
+                st.str_sum += x.len() + (if x.is_empty() { 0 } else { x.byte(0).to_u64() })
+            }
+        }
+    }
+    st.digest()
+}
+
+fn json_opt(input: Input) -> u64 {
+    let t = input.data.view_of()
+    let len = t.len()
+    let st = Stats {}
+    let i: u64 = 0
+    while i < len {
+        let c = t[i]
+        i += 1
+        if c == '"' {
+            let s = i
+            while t[i] != '"' { i += if t[i] == '\\' { 2 } else { 1 } }
+            st.strs += 1
+            st.str_sum += i - s + (if i > s { t[s].to_u64() } else { 0 })
+            i += 1
+        } else if c == '-' || is_digit(c) {
+            let v: u64 = if c == '-' { 0 } else { (c - '0').to_u64() }
+            while i < len && is_digit(t[i]) {
+                v = v * 10 + (t[i] - '0').to_u64()
+                i += 1
+            }
+            st.ints = if c == '-' { st.ints.wrapping_sub(v) } else { st.ints.wrapping_add(v) }
+        } else if is_alpha(c) {
+            while i < len && is_alpha(t[i]) { i += 1 }
+            st.lits += 1
+        } else if c == '{' {
+            st.objs += 1
+        } else if c == '[' {
+            st.arrs += 1
+        }
+    }
+    st.digest()
+}
+
+// ---- nbody ----
+const STEPS: u64 = 4
+const DT: f64 = 0.01
+const EPS: f64 = 0.01
+
+@derive(Copy) pub struct Vec3 { pub x: f64 = 0.0, pub y: f64 = 0.0, pub z: f64 = 0.0 }
+@derive(Copy) pub struct Body { pub p: Vec3, pub v: Vec3, pub m: f64 }
+
+fn init(i: u64, k: u64) -> f64 { ((i * k) % 1009).to_f64() / 1009.0 }
+
+fn nbody_naive(input: Input) -> u64 {
+    let n = input.n
+    let b: Vec<Body> = []
+    for i in 0..n {
+        b.push(Body { p: Vec3 { x: init(i, 7), y: init(i, 11), z: init(i, 13) }, v: Vec3 {}, m: init(i, 17) + 0.5 })
+    }
+    let acc: Vec<Vec3> = Vec.filled(n, Vec3 {})
+    for _s in 0..STEPS {
+        for i in 0..n {
+            let ax: f64 = 0.0
+            let ay: f64 = 0.0
+            let az: f64 = 0.0
+            for j in 0..n {
+                let dx = b[j].p.x - b[i].p.x
+                let dy = b[j].p.y - b[i].p.y
+                let dz = b[j].p.z - b[i].p.z
+                let d2 = dx * dx + dy * dy + dz * dz + EPS
+                let f = b[j].m / (d2 * d2.sqrt())
+                ax += dx * f
+                ay += dy * f
+                az += dz * f
+            }
+            acc[i] = Vec3 { x: ax, y: ay, z: az }
+        }
+        for i in 0..n {
+            b[i].v.x += acc[i].x * DT
+            b[i].v.y += acc[i].y * DT
+            b[i].v.z += acc[i].z * DT
+            b[i].p.x += b[i].v.x * DT
+            b[i].p.y += b[i].v.y * DT
+            b[i].p.z += b[i].v.z * DT
+        }
+    }
+    let h: u64 = 0
+    for q in b { h = mix(mix(mix(h, q.p.x.to_bits()), q.p.y.to_bits()), q.p.z.to_bits()) }
+    h
+}
+
+fn pull(p: Vec3, m: f64, xs: [f64], ys: [f64], zs: [f64], mut ax: [f64], mut ay: [f64], mut az: [f64]) {
+    let n = xs.len()
+    let y = ys[0..n]
+    let z = zs[0..n]
+    assert ax.len() == n && ay.len() == n && az.len() == n
+    for j in 0..n {
+        let dx = p.x - xs[j]
+        let dy = p.y - y[j]
+        let dz = p.z - z[j]
+        let d2 = dx * dx + dy * dy + dz * dz + EPS
+        let f = m / (d2 * d2.sqrt())
+        ax[j] += dx * f
+        ay[j] += dy * f
+        az[j] += dz * f
+    }
+}
+
+fn step(mut p: [f64], mut v: [f64], a: [f64]) {
+    let n = p.len()
+    assert v.len() == n && a.len() == n
+    for i in 0..n {
+        v[i] += a[i] * DT
+        p[i] += v[i] * DT
+    }
+}
+
+fn column(n: u64, k: u64, add: f64, pad: u64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.filled(n + pad, 0.0)
+    for i in 0..n { v[pad + i] = init(i, k) + add }
+    v
+}
+
+fn zero(mut v: [f64]) {
+    for i in 0..v.len() { v[i] = 0.0 }
+}
+
+fn nbody_opt(input: Input) -> u64 {
+    let n = input.n
+    // Each buffer starts at its own offset p1..p6: with equal page offsets, some heap layouts
+    // make a whole process run 3.6x slower (see README).
+    let p1: u64 = 17
+    let p2 = 2 * p1
+    let p3 = 3 * p1
+    let p4 = 4 * p1
+    let p5 = 5 * p1
+    let p6 = 6 * p1
+    let x = column(n, 7, 0.0, p1)
+    let y = column(n, 11, 0.0, p2)
+    let z = column(n, 13, 0.0, p3)
+    let m = column(n, 17, 0.5, 0)
+    let vx: Vec<f64> = Vec.filled(n, 0.0)
+    let vy: Vec<f64> = Vec.filled(n, 0.0)
+    let vz: Vec<f64> = Vec.filled(n, 0.0)
+    let ax: Vec<f64> = Vec.filled(n + p4, 0.0)
+    let ay: Vec<f64> = Vec.filled(n + p5, 0.0)
+    let az: Vec<f64> = Vec.filled(n + p6, 0.0)
+    for _s in 0..STEPS {
+        zero(mut ax)
+        zero(mut ay)
+        zero(mut az)
+        for i in 0..n {
+            pull(Vec3 { x: x[p1 + i], y: y[p2 + i], z: z[p3 + i] }, m[i], x[p1..p1 + n], y[p2..p2 + n], z[p3..p3 + n], mut ax.slice_mut(p4, p4 + n), mut ay.slice_mut(p5, p5 + n), mut az.slice_mut(p6, p6 + n))
+        }
+        step(mut x.slice_mut(p1, p1 + n), mut vx, ax[p4..p4 + n])
+        step(mut y.slice_mut(p2, p2 + n), mut vy, ay[p5..p5 + n])
+        step(mut z.slice_mut(p3, p3 + n), mut vz, az[p6..p6 + n])
+    }
+    let h: u64 = 0
+    for i in 0..n { h = mix(mix(mix(h, x[p1 + i].to_bits()), y[p2 + i].to_bits()), z[p3 + i].to_bits()) }
+    h
+}
+
+// ---- driver ----
+fn run(workload: str, opt: bool, input: Input) -> u64 fails { std.Malformed, std.Overflow } {
+    match workload {
+        "matmul" => if opt { matmul_opt(input) } else { matmul_naive(input) }
+        "wordcount" => if opt { wordcount_opt(input) } else { wordcount_naive(input)? }
+        "json" => if opt { json_opt(input) } else { json_naive(input)? }
+        "nqueen" => if opt { nqueen_opt(input) } else { nqueen_naive(input) }
+        "bintree" => if opt { bintree_opt(input) } else { bintree_naive(input) }
+        "kmer" => if opt { kmer_opt(input) } else { kmer_naive(input)? }
+        "sieve" => if opt { sieve_opt(input) } else { sieve_naive(input) }
+        "sort" => if opt { sort_opt(input) } else { sort_naive(input) }
+        "lcs" => if opt { lcs_opt(input) } else { lcs_naive(input) }
+        "bfs" => if opt { bfs_opt(input) } else { bfs_naive(input) }
+        _ => if opt { nbody_opt(input) } else { nbody_naive(input) }
+    }
+}
+
+fn known(w: str) -> bool { w == "matmul" || w == "wordcount" || w == "json" || w == "nbody"
+        || w == "nqueen" || w == "bintree" || w == "kmer" || w == "sieve" || w == "sort" || w == "lcs" || w == "bfs" }
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 4 || !known(args[0]) {
+            std.sys.Stdio.eprintln("usage: bench <workload> <naive|opt> <input> <reps>")
+            return 2
+        }
+        let file = args[0] == "wordcount" || args[0] == "json"
+        let input = if file {
+            Input { data: std.sys.Fs.read(args[2])?, n: 0 }
+        } else {
+            Input { data: [], n: std.num.parse_u64(args[2])? }
+        }
+        let opt = args[1] == "opt"
+        let out = run(args[0], opt, input)? // warm-up
+        for _r in 0..std.num.parse_u64(args[3])? {
+            let t0 = std.perf.now_ns()
+            let o = run(args[0], opt, input)?
+            let dt = std.perf.now_ns() - t0
+            std.sys.Stdio.write_out("ns=$dt\n")?
+            assert o == out
+        }
+        let line = std.bytes.Bytes.new()
+        line.push_str("out=")
+        line.push_hex(out, 16, std.enc.Case.Lower)
+        line.push_str("\n")
+        std.sys.Stdio.write_out(line)?
+        0
+    }
+}

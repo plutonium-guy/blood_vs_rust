@@ -1,0 +1,415 @@
+// Second set of kernels. Input is a size n.
+namespace bench
+
+const NIL: u32 = 4294967295
+
+@derive(Copy) pub struct Rng { pub s: u64 }
+
+fn Rng.next(mut r: Rng) -> u32 {
+    r.s = r.s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (r.s >> 33).to_u32()
+}
+
+// ---- nqueen ----
+fn queen_ok(cols: Vec<u64>, row: u64, c: u64) -> bool {
+    for r in 0..row {
+        let q = cols[r]
+        let d = if q > c { q - c } else { c - q }
+        if d == 0 || d == row - r { return false }
+    }
+    true
+}
+
+fn queens(mut cols: Vec<u64>, row: u64, n: u64) -> u64 {
+    if row == n { return 1 }
+    let found: u64 = 0
+    for c in 0..n {
+        if queen_ok(cols, row, c) {
+            cols[row] = c
+            found += queens(mut cols, row + 1, n)
+        }
+    }
+    found
+}
+
+fn nqueen_naive(input: Input) -> u64 {
+    let cols: Vec<u64> = Vec.filled(input.n, 0)
+    queens(mut cols, 0, input.n)
+}
+
+fn queen_bits(full: u32, cols: u32, l: u32, r: u32) -> u64 {
+    if cols == full { return 1 }
+    let found: u64 = 0
+    let open: u32 = full & ~(cols | l | r)
+    while open != 0 {
+        let b = open & (0u32).wrapping_sub(open)
+        open = open ^ b
+        found += queen_bits(full, cols | b, (l | b) << 1, (r | b) >> 1)
+    }
+    found
+}
+
+fn nqueen_opt(input: Input) -> u64 { queen_bits(((1u64 << input.n) - 1).to_u32(), 0, 0, 0) }
+
+// ---- bintree ----
+const TREES: u64 = 4
+
+pub struct Node { pub l: Option<Box<Node>>, pub r: Option<Box<Node>>, pub v: u64 }
+
+fn grow(depth: u64, v: u64) -> Box<Node> {
+    if depth == 0 { return Box.new(Node { l: .None, r: .None, v: v }) }
+    Box.new(Node { l: .Some(grow(depth - 1, 2 * v)), r: .Some(grow(depth - 1, 2 * v + 1)), v: v })
+}
+
+fn check(t: Node) -> u64 {
+    let l: u64 = if t.l is .Some(x) { check(x.view()) } else { 0 }
+    let r: u64 = if t.r is .Some(x) { check(x.view()) } else { 0 }
+    mix(l, t.v).wrapping_add(r)
+}
+
+fn bintree_naive(input: Input) -> u64 {
+    let h: u64 = 0
+    for i in 1..=TREES {
+        let t = grow(input.n, i)
+        h = mix(h, check(t.view()))
+    }
+    h
+}
+
+@derive(Copy) pub struct Cell { pub v: u64, pub l: u32, pub r: u32 }
+
+fn grow_at(mut a: Vec<Cell>, depth: u64, v: u64) -> u32 {
+    let at = a.len()
+    a.push(Cell { v: v, l: NIL, r: NIL })
+    if depth > 0 {
+        let l = grow_at(mut a, depth - 1, 2 * v)
+        a[at].l = l
+        let r = grow_at(mut a, depth - 1, 2 * v + 1)
+        a[at].r = r
+    }
+    at.to_u32()
+}
+
+fn check_at(a: [Cell], at: u32) -> u64 {
+    let c = a[at.to_u64()]
+    let l: u64 = if c.l != NIL { check_at(a, c.l) } else { 0 }
+    let r: u64 = if c.r != NIL { check_at(a, c.r) } else { 0 }
+    mix(l, c.v).wrapping_add(r)
+}
+
+fn bintree_opt(input: Input) -> u64 {
+    let a = Vec.with_capacity<Cell>(2u64 << input.n)
+    let h: u64 = 0
+    for i in 1..=TREES {
+        a.clear()
+        let root = grow_at(mut a, input.n, i)
+        h = mix(h, check_at(a, root))
+    }
+    h
+}
+
+// ---- kmer ----
+const K: u64 = 8
+
+fn bases(n: u64) -> Vec<u8> {
+    let s: Vec<u8> = Vec.filled(n, 0)
+    let rng = Rng { s: 7 }
+    for i in 0..n { s[i] = b"ACGT"[(rng.next() & 3).to_u64()] }
+    s
+}
+
+fn kmer_naive(input: Input) -> u64 fails { std.Malformed } {
+    let s = std.text.from_utf8(bases(input.n))?
+    let tab = Map.new<str, u64>()
+    let i: u64 = 0
+    while i + K <= input.n {
+        let _at = tab.update_or_insert(s[i..i + K].clone(), { => 1 }, { mut c => c += 1 })
+        i += 1
+    }
+    let ks = tab.keys_view()
+    let vs = tab.values_view()
+    let sum: u64 = 0
+    for e in 0..ks.len() {
+        let c: u64 = 0
+        for j in 0..ks[e].len() {
+            let x = ks[e].byte(j)
+            c = c * 4 + (if x == 'A' { 0 } else if x == 'C' { 1 } else if x == 'G' { 2 } else { 3 })
+        }
+        sum = sum.wrapping_add(mix(c, vs[e]))
+    }
+    sum
+}
+
+fn kmer_opt(input: Input) -> u64 {
+    let s = bases(input.n)
+    let tab: Vec<u32> = Vec.filled(65536, 0)
+    let c: u64 = 0
+    for i in 0..input.n {
+        let x = s[i]
+        c = (c * 4 + (((x >> 1) ^ (x >> 2)) & 3).to_u64()) & 0xffff // A C G T -> 0 1 2 3
+        if i + 1 >= K { tab[c] += 1 }
+    }
+    let sum: u64 = 0
+    for k in 0..tab.len() {
+        if tab[k] != 0 { sum = sum.wrapping_add(mix(k, tab[k].to_u64())) }
+    }
+    sum
+}
+
+// ---- sieve ----
+fn sieve_naive(input: Input) -> u64 {
+    let n = input.n
+    let comp: Vec<u8> = Vec.filled(n + 1, 0)
+    let count: u64 = 0
+    let sum: u64 = 0
+    for i in 2..=n {
+        if comp[i] != 0 { continue }
+        count += 1
+        sum += i
+        let j = i * i
+        while j <= n {
+            comp[j] = 1
+            j += i
+        }
+    }
+    mix(count, sum)
+}
+
+fn strike(mut seg: [u8], from: u64, step: u64) -> u64 {
+    let w = seg.len()
+    let j = from
+    while j < w {
+        seg[j] = 1
+        j += step
+    }
+    j - w
+}
+
+// Odd numbers only, one cache-sized segment at a time. Byte k of a segment is 2*(lo+k)+1.
+fn sieve_opt(input: Input) -> u64 {
+    let seg_len: u64 = 65536
+    let n = input.n
+    let half = (n + 1) / 2
+    let r: u64 = 1
+    while r * r <= n { r += 1 }
+    let small: Vec<u8> = Vec.filled(r + 1, 0)
+    let seg: Vec<u8> = Vec.filled(seg_len, 0)
+    let ps: Vec<u64> = []
+    let at: Vec<u64> = []
+    let i: u64 = 3
+    while i <= r {
+        if small[i] == 0 {
+            ps.push(i)
+            at.push(i * i / 2)
+            let j = i * i
+            while j <= r {
+                small[j] = 1
+                j += i
+            }
+        }
+        i += 2
+    }
+    let count: u64 = 1
+    let sum: u64 = 2
+    let lo: u64 = 0
+    while lo < half {
+        let w = std.num.min(half - lo, seg_len)
+        for k in 0..seg_len { seg[k] = 0 }
+        if lo == 0 { seg[0] = 1 } // 1 is not prime
+        for p in 0..ps.len() { at[p] = strike(mut seg.slice_mut(0, w), at[p], ps[p]) }
+        for k in 0..w {
+            if seg[k] == 0 {
+                count += 1
+                sum += 2 * (lo + k) + 1
+            }
+        }
+        lo += seg_len
+    }
+    mix(count, sum)
+}
+
+// ---- sort ----
+fn keys(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.filled(n, 0)
+    let rng = Rng { s: 3 }
+    for i in 0..n { v[i] = rng.next() }
+    v
+}
+
+fn hash_all(v: [u32]) -> u64 {
+    let h: u64 = 0
+    for x in v { h = mix(h, x.to_u64()) }
+    h
+}
+
+fn merge_sort(v: [u32]) -> Vec<u32> {
+    if v.len() < 2 { return v.to_vec() }
+    let m = v.len() / 2
+    let a = merge_sort(v[0..m])
+    let b = merge_sort(v[m..v.len()])
+    let out = Vec.with_capacity<u32>(v.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if b[j] < a[i] {
+            out.push(b[j])
+            j += 1
+        } else {
+            out.push(a[i])
+            i += 1
+        }
+    }
+    while i < a.len() {
+        out.push(a[i])
+        i += 1
+    }
+    while j < b.len() {
+        out.push(b[j])
+        j += 1
+    }
+    out
+}
+
+fn sort_naive(input: Input) -> u64 { hash_all(merge_sort(keys(input.n))) }
+
+fn radix_pass(a: [u32], mut b: [u32], shift: u32) {
+    let at: [u64; 256] = [0; 256]
+    for x in a { at[((x >> shift) & 255).to_u64()] += 1 }
+    let sum: u64 = 0
+    for d in 0..256u64 {
+        let c = at[d]
+        at[d] = sum
+        sum += c
+    }
+    for x in a {
+        let d = ((x >> shift) & 255).to_u64()
+        b[at[d]] = x
+        at[d] += 1
+    }
+}
+
+fn sort_opt(input: Input) -> u64 {
+    let a = keys(input.n)
+    let b: Vec<u32> = Vec.filled(input.n, 0)
+    radix_pass(a, mut b, 0)
+    radix_pass(b, mut a, 8)
+    radix_pass(a, mut b, 16)
+    radix_pass(b, mut a, 24)
+    hash_all(a)
+}
+
+// ---- lcs ----
+fn dna(n: u64, seed: u64) -> Vec<u8> {
+    let s: Vec<u8> = Vec.filled(n, 0)
+    let rng = Rng { s: seed }
+    for i in 0..n { s[i] = (rng.next() & 3).to_u8() }
+    s
+}
+
+fn lcs_naive(input: Input) -> u64 {
+    let n = input.n
+    let a = dna(n, 1)
+    let b = dna(n, 2)
+    let t: Vec<Vec<u32>> = []
+    for _i in 0..=n { t.push(Vec.filled(n + 1, 0)) }
+    for i in 1..=n {
+        for j in 1..=n {
+            t[i][j] = if a[i - 1] == b[j - 1] { t[i - 1][j - 1] + 1 } else { std.num.max(t[i - 1][j], t[i][j - 1]) }
+        }
+    }
+    t[n][n].to_u64()
+}
+
+fn lcs_row(c: u8, b: [u8], mut row: [u32]) {
+    let n = row.len()
+    let bs = b[0..n]
+    let diag: u32 = 0
+    let left: u32 = 0
+    for j in 0..n {
+        let up = row[j]
+        let best = if up > left { up } else { left }
+        left = if c == bs[j] { diag + 1 } else { best }
+        diag = up
+        row[j] = left
+    }
+}
+
+fn lcs_opt(input: Input) -> u64 {
+    let n = input.n
+    let a = dna(n, 1)
+    let b = dna(n, 2)
+    let row: Vec<u32> = Vec.filled(n, 0)
+    for c in a { lcs_row(c, b, mut row) }
+    row[n - 1].to_u64()
+}
+
+// ---- bfs ----
+const DEG: u64 = 8
+
+fn bfs_naive(input: Input) -> u64 {
+    let n = input.n
+    let adj: Vec<Vec<u32>> = []
+    for _i in 0..n { adj.push([]) }
+    let rng = Rng { s: 5 }
+    for _e in 0..n * DEG {
+        let u = rng.next().to_u64() % n
+        let v = rng.next().to_u64() % n
+        adj[u].push(v.to_u32())
+    }
+    let dist: Vec<u32> = Vec.filled(n, NIL)
+    let q: Vec<u32> = [0]
+    dist[0] = 0
+    let head: u64 = 0
+    while head < q.len() {
+        let u = q[head].to_u64()
+        head += 1
+        for v in adj[u] {
+            if dist[v.to_u64()] == NIL {
+                dist[v.to_u64()] = dist[u] + 1
+                q.push(v)
+            }
+        }
+    }
+    hash_all(dist)
+}
+
+// Edges packed into one array, grouped by source.
+fn bfs_opt(input: Input) -> u64 {
+    let n = input.n
+    let m = n * DEG
+    let us: Vec<u32> = Vec.filled(m, 0)
+    let vs: Vec<u32> = Vec.filled(m, 0)
+    let to: Vec<u32> = Vec.filled(m, 0)
+    let off: Vec<u32> = Vec.filled(n + 2, 0)
+    let dist: Vec<u32> = Vec.filled(n, NIL)
+    let q: Vec<u32> = Vec.filled(n, 0)
+    let rng = Rng { s: 5 }
+    for e in 0..m {
+        us[e] = (rng.next().to_u64() % n).to_u32()
+        vs[e] = (rng.next().to_u64() % n).to_u32()
+        off[us[e].to_u64() + 2] += 1
+    }
+    for i in 2..n + 2 { off[i] += off[i - 1] }
+    for e in 0..m {
+        let s = us[e].to_u64() + 1
+        to[off[s].to_u64()] = vs[e]
+        off[s] += 1
+    }
+    dist[0] = 0
+    let head: u64 = 0
+    let tail: u64 = 1
+    while head < tail {
+        let u = q[head].to_u64()
+        head += 1
+        let d = dist[u] + 1
+        for i in off[u].to_u64()..off[u + 1].to_u64() {
+            let v = to[i]
+            if dist[v.to_u64()] == NIL {
+                dist[v.to_u64()] = d
+                q[tail] = v
+                tail += 1
+            }
+        }
+    }
+    hash_all(dist)
+}
